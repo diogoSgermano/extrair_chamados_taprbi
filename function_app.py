@@ -9,7 +9,7 @@ from azure.storage.blob import BlobServiceClient
 
 app = func.FunctionApp()
 
-# Reduz o ruído dos logs HTTP do SDK do Storage.
+# Silencia logs HTTP do SDK.
 logging.getLogger("azure").setLevel(logging.WARNING)
 
 CONTAINER_NAME = "bronze"
@@ -32,11 +32,7 @@ TABELAS = [
 
 
 def montar_conexao_sql(sufixo: str = "") -> str:
-    """Monta a connection string a partir das variáveis de ambiente.
-
-    sufixo="" -> banco de origem (HOST, DATABASE, USER, PASSWORD)
-    sufixo="_DESTINO" -> banco de destino (HOST_DESTINO, ...)
-    """
+    """sufixo="_DESTINO" usa o banco de destino; vazio usa o de origem."""
     return (
         "DRIVER={ODBC Driver 18 for SQL Server};"
         f"SERVER={os.environ['HOST' + sufixo]};"
@@ -49,11 +45,9 @@ def montar_conexao_sql(sufixo: str = "") -> str:
     )
 
 
-# ---------------------------------------------------------------------------
-# 1) EXTRAÇÃO: banco de origem -> Bronze (JSON particionado por ano/mês/dia)
-# ---------------------------------------------------------------------------
+# Extração: origem -> Bronze (JSON particionado por data)
 @app.timer_trigger(
-    schedule="0 0 3 * * *",  # todo dia às 03:00 UTC
+    schedule="0 0 3 * * *",  # 03:00 UTC
     arg_name="myTimer",
     run_on_startup=False,
     use_monitor=True,
@@ -93,8 +87,7 @@ def extrair_chamados(myTimer: func.TimerRequest) -> None:
                     resultado = cursor.fetchone()
 
                     if not resultado:
-                        # Pode não existir ou o usuário pode não ter permissão
-                        # (INFORMATION_SCHEMA só mostra o que o usuário enxerga).
+                        # Inexistente ou sem permissão de leitura.
                         cursor.execute(
                             """
                             SELECT TABLE_NAME
@@ -124,7 +117,7 @@ def extrair_chamados(myTimer: func.TimerRequest) -> None:
 
                     dados_tabela = [dict(zip(colunas, linha)) for linha in linhas]
 
-                    # default=str converte datas, Decimal, etc. para texto
+                    # default=str: datas, Decimal etc.
                     dados_json = json.dumps(
                         dados_tabela, ensure_ascii=False, default=str, indent=4
                     )
@@ -158,8 +151,7 @@ def extrair_chamados(myTimer: func.TimerRequest) -> None:
         logging.exception("Erro geral durante a extração para o Data Lake.")
         raise
 
-    # Falha explícita: evita que a carga use um conjunto de arquivos incompleto
-    # sem que ninguém perceba.
+    # Falha explícita: evita carga com arquivos incompletos.
     if falhas:
         raise RuntimeError(f"Extração incompleta. Tabelas com erro: {falhas}")
 
@@ -169,9 +161,7 @@ def extrair_chamados(myTimer: func.TimerRequest) -> None:
     logging.info("EXTRAÇÃO CONCLUÍDA COM SUCESSO.")
 
 
-# ---------------------------------------------------------------------------
-# 2) CARGA: Bronze -> banco de destino (Azure SQL), respeitando as FKs
-# ---------------------------------------------------------------------------
+# Carga: Bronze -> destino (Azure SQL), respeitando as FKs
 def obter_ultimo_json(container_client, tabela):
     prefixo = f"{FONTE}/{tabela}/"
 
@@ -200,7 +190,6 @@ def obter_ultimo_json(container_client, tabela):
 
 
 def obter_colunas(cursor, tabela):
-    """Retorna {nome_coluna: is_identity} da tabela no banco de destino."""
     cursor.execute(
         """
         SELECT c.name, c.is_identity
@@ -218,10 +207,7 @@ def obter_colunas(cursor, tabela):
 
 
 def calcular_ordem_carga(cursor, tabelas):
-    """Ordena as tabelas lendo as FKs reais do banco (pais antes dos filhos).
-
-    Assim a ordem nunca fica errada, mesmo que o modelo mude.
-    """
+    """Pais antes dos filhos, conforme as FKs."""
     cursor.execute(
         """
         SELECT
@@ -243,7 +229,7 @@ def calcular_ordem_carga(cursor, tabelas):
     pais_de = {tabela: set() for tabela in tabelas}
 
     for filho, pai in cursor.fetchall():
-        # ignora FKs fora da lista e auto-referências
+        # Ignora FKs externas à lista e auto-referências.
         if filho in conjunto and pai in conjunto and filho != pai:
             pais_de[filho].add(pai)
 
@@ -266,7 +252,7 @@ def calcular_ordem_carga(cursor, tabelas):
 
 
 @app.timer_trigger(
-    schedule="0 0 4 * * *",  # todo dia às 04:00 UTC (depois da extração)
+    schedule="0 0 4 * * *",  # 04:00 UTC, após a extração
     arg_name="myTimer",
     run_on_startup=False,
     use_monitor=True,
@@ -280,7 +266,7 @@ def carregar_bronze_para_sql(myTimer: func.TimerRequest) -> None:
         )
         container_client = blob_service_client.get_container_client(CONTAINER_NAME)
 
-        # 1. Ler todos os arquivos antes de alterar o SQL.
+        # Lê tudo antes de alterar o SQL.
         dados_tabelas = {}
 
         for tabela in TABELAS:
@@ -304,18 +290,16 @@ def carregar_bronze_para_sql(myTimer: func.TimerRequest) -> None:
         if not tabelas_ativas:
             raise FileNotFoundError("Nenhum JSON encontrado no bronze.")
 
-        # 2. Conectar no banco de destino.
         with pyodbc.connect(montar_conexao_sql("_DESTINO")) as conexao:
             conexao.autocommit = False
             cursor = conexao.cursor()
             cursor.fast_executemany = True
 
-            # 3. Descobrir a ordem correta pelas FKs.
             ordem_carga = calcular_ordem_carga(cursor, tabelas_ativas)
             ordem_exclusao = list(reversed(ordem_carga))
             logging.info("Ordem de carga: %s", ordem_carga)
 
-            # 4. Validar colunas antes de apagar qualquer dado.
+            # Valida colunas antes de apagar dados.
             metadados = {}
 
             for tabela in ordem_carga:
@@ -346,12 +330,11 @@ def carregar_bronze_para_sql(myTimer: func.TimerRequest) -> None:
 
                     metadados[tabela] = (colunas_json, colunas_banco)
 
-            # 5. Apagar registros antigos (filhos primeiro).
+            # Filhos primeiro.
             for tabela in ordem_exclusao:
                 cursor.execute(f"DELETE FROM [{ESQUEMA}].[{tabela}]")
                 logging.info("Dados antigos removidos: %s.%s", ESQUEMA, tabela)
 
-            # 6. Inserir novos registros (pais primeiro).
             for tabela in ordem_carga:
                 registros = dados_tabelas[tabela]
 
@@ -390,11 +373,10 @@ def carregar_bronze_para_sql(myTimer: func.TimerRequest) -> None:
                     "SUCESSO: %s recebeu %d registros.", tabela, len(registros)
                 )
 
-            # 7. Confirmar tudo de uma vez (se algo falhar, nada é alterado).
+            # Commit único: falha não altera o destino.
             conexao.commit()
             logging.info("CARGA CONCLUÍDA COM SUCESSO.")
 
-            # Verificação pós-commit: mostra ONDE os dados foram gravados.
             cursor.execute("SELECT @@SERVERNAME, DB_NAME()")
             servidor, banco = cursor.fetchone()
             logging.info("DESTINO DA CARGA: servidor=%s | banco=%s", servidor, banco)
